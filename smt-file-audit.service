@@ -6,9 +6,9 @@ Description=smt-file-audit (read-only file log next to smt-monitor)
 After=network-online.target remote-fs.target
 
 [Service]
-User=panasoni-mes
-WorkingDirectory=/home/panasoni-mes/smt-file-audit
-ExecStart=/usr/bin/python3 /home/panasoni-mes/smt-file-audit/file_audit.py watch
+User=gatewaypc
+WorkingDirectory=/home/gatewaypc/smt-file-audit
+ExecStart=/usr/bin/python3 /home/gatewaypc/smt-file-audit/file_audit.py watch
 Restart=always
 RestartSec=10
 

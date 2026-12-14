@@ -47,7 +47,8 @@ def now_str():
 def load_config(path):
     if not os.path.isfile(path):
         sys.exit("Config file not found: %s (copy config.example.ini to config.ini)" % path)
-    cp = configparser.ConfigParser()
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";",))
+    cp.optionxform = str  # keep key case
     cp.read(path, encoding="utf-8")
     s = cp["settings"] if cp.has_section("settings") else {}
     cfg = {
@@ -270,6 +271,81 @@ def find(cfg, text):
         print("No file containing '%s' was ever seen in any watched folder." % text)
 
 
+# --------------------------------------------------------------------------- import from smt-monitor
+
+def read_smt_mounts(yaml_path):
+    """Tiny reader for the 'mounts:' list of smt-monitor's config.yaml (no PyYAML needed)."""
+    mounts, cur, in_mounts = [], None, False
+    with open(yaml_path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            text = line.split(" #", 1)[0].rstrip() if not line.lstrip().startswith("#") else ""
+            if not text.strip():
+                continue
+            indent = len(text) - len(text.lstrip())
+            if indent == 0:
+                in_mounts = text.startswith("mounts:")
+                continue
+            if not in_mounts:
+                continue
+            body = text.strip()
+            if body.startswith("- "):
+                cur = {}
+                mounts.append(cur)
+                body = body[2:].strip()
+            if cur is not None and ":" in body:
+                key, val = body.split(":", 1)
+                val = val.strip().strip('"').strip("'")
+                cur[key.strip()] = val.replace("\\\\", "\\")
+    return mounts
+
+
+def import_config(yaml_path, out_path):
+    if os.path.exists(out_path):
+        sys.exit("%s already exists; delete or rename it first" % out_path)
+    mounts = read_smt_mounts(yaml_path)
+    if not mounts:
+        sys.exit("No mounts found in %s" % yaml_path)
+    lines = [
+        "; made by: file_audit.py import %s" % yaml_path,
+        "[settings]",
+        "poll_seconds = 5",
+        "archive_poll_seconds = 30",
+        "extensions = csv",
+        "log_dir = audit-logs",
+        "",
+    ]
+    used = set()
+    for m in mounts:
+        name = m.get("name") or m.get("id") or "mount"
+        if name in used:
+            name = "%s_%s" % (name, m.get("id", len(used)))
+        used.add(name)
+        lines.append("[%s]" % name)
+        for place in PLACES:
+            if m.get(place):
+                lines.append("%-7s = %s" % (place, m[place]))
+        lines.append("")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    print("Wrote %s with %d line(s): %s" % (out_path, len(used), ", ".join(sorted(used))))
+    print("Check the paths, then run: python3 file_audit.py check")
+
+
+def check(cfg):
+    """Show whether every folder in config.ini can be read, and how many files it has now."""
+    bad = 0
+    for line, folders in cfg["lines"].items():
+        for place, folder in folders.items():
+            try:
+                n = len(list_files(folder, cfg["extensions"]))
+                print("  OK    %-12s %-8s %5d files  %s" % (line, place, n, folder))
+            except OSError as err:
+                bad += 1
+                print("  FAIL  %-12s %-8s %s  (%s)" % (line, place, folder, err.strerror))
+    print("\n%d folder(s) cannot be read." % bad if bad else "\nAll folders readable.")
+
+
 # --------------------------------------------------------------------------- main
 
 def main():
@@ -284,10 +360,18 @@ def main():
     t.add_argument("--out", help="CSV to write (default: audit-logs/tally-<from>_<to>.csv)")
     f = sub.add_parser("find", help="history of one file (part of its name is enough)")
     f.add_argument("text")
+    im = sub.add_parser("import", help="make config.ini from smt-monitor's config.yaml")
+    im.add_argument("yaml")
+    sub.add_parser("check", help="test that every folder in config.ini can be read")
     args = ap.parse_args()
 
+    if args.cmd == "import":
+        import_config(args.yaml, args.config)
+        return
     cfg = load_config(args.config)
-    if args.cmd == "watch":
+    if args.cmd == "check":
+        check(cfg)
+    elif args.cmd == "watch":
         watch(cfg)
     elif args.cmd == "tally":
         d_from = args.date_from or dt.date.today().isoformat()

@@ -16,13 +16,19 @@ Needs only Python 3.6+ (no pip install).
 ## Set up on the server
 
 ```bash
-# copy this folder to the server, e.g. /home/panasoni-mes/smt-file-audit
-cp config.example.ini config.ini
-nano config.ini          # one [LINE] section per line, use the HOST paths (/mnt/..., not /app/...)
-python3 file_audit.py watch    # try it; Ctrl+C to stop
+# 1. copy this folder to the server, e.g. ~/smt-file-audit
+# 2. make config.ini from smt-monitor's own config (find it with: sudo docker inspect <container> | grep config)
+python3 file_audit.py import /path/to/smt-monitor/config.yaml
+# 3. test that every folder can be read (needs the same /mnt shares the host has)
+python3 file_audit.py check
+# 4. try it; Ctrl+C to stop
+python3 file_audit.py watch
 ```
 
-Keep it running all the time with systemd (starts again after a reboot):
+Or write `config.ini` by hand from `config.example.ini` (use HOST paths).
+
+Keep it running all the time with systemd (starts again after a reboot). First set
+`User=` and the two paths in `smt-file-audit.service` to your user and folder:
 
 ```bash
 sudo cp smt-file-audit.service /etc/systemd/system/
@@ -76,3 +82,4 @@ python3 file_audit.py find 20261214_0930
 ## Change log
 
 - 2026-12-14: first version: watch, tally, find; systemd unit.
+- 2026-12-14: `import` (config.ini from smt-monitor config.yaml), `check` (test folders); fix: comments after values in config.ini.
