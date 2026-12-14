@@ -93,4 +93,5 @@ python3 file_audit.py find 20261214_0930
 
 - 2026-12-14: first version: watch, tally, find; systemd unit.
 - 2026-12-14: `import` (config.ini from smt-monitor config.yaml), `check` (test folders); fix: comments after values in config.ini.
+- 2026-12-14: fast on huge folders (names only, stat only new files); first start writes one ALREADY_THERE summary per dest/archive folder; check shows time per folder.
 - 2026-12-14: one CSV per line per day (`audit-logs/<LINE>/`), tally per line with `minutes_source_to_dest1` and SLOW flag, `config.lm.ini` for LM1–LM4, import skips `enabled: false`.

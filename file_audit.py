@@ -99,8 +99,9 @@ class AuditLog:
 # --------------------------------------------------------------------------- watching
 
 def list_files(folder, extensions):
-    """Top-level files only (same as smt-monitor). Returns {name: (size, modified)}."""
-    out = {}
+    """Names of top-level files only (same as smt-monitor). Names only: no per-file stat, so a huge
+    MES-Archive on a network share stays fast."""
+    out = set()
     with os.scandir(folder) as it:
         for e in it:
             if e.name.startswith("."):
@@ -108,14 +109,20 @@ def list_files(folder, extensions):
             if extensions and e.name.rsplit(".", 1)[-1].lower() not in extensions:
                 continue
             try:
-                if not e.is_file():
-                    continue
-                st = e.stat()
-                mod = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                out[e.name] = (st.st_size, mod)
+                if e.is_file():
+                    out.add(e.name)
             except OSError:
                 continue  # file vanished while listing
     return out
+
+
+def file_info(folder, name):
+    """(size, modified) of one file, or ('', '') if it is already gone."""
+    try:
+        st = os.stat(os.path.join(folder, name))
+        return st.st_size, dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    except OSError:
+        return "", ""
 
 
 def watch(cfg):
@@ -164,20 +171,31 @@ def watch(cfg):
                 before = known.get(key)
                 if before is None:
                     # never listed this folder before: record what is already there
-                    event = "ALREADY_THERE" if first_run else "SEEN"
-                    for name, (size, mod) in sorted(current.items()):
-                        log.write(line, place, event, name, size, mod)
+                    if first_run and place != "source":
+                        # dest/archive can hold thousands of old files: one summary line, no per-file rows
+                        log.write(line, place, "ALREADY_THERE", note="%d files already in %s" % (len(current), folder))
+                        new_state = {n: ["", ""] for n in current}
+                    else:
+                        event = "ALREADY_THERE" if first_run else "SEEN"
+                        new_state = {}
+                        for name in sorted(current):
+                            new_state[name] = list(file_info(folder, name))
+                            log.write(line, place, event, name, *new_state[name])
                 else:
-                    for name in sorted(set(current) - set(before)):
-                        size, mod = current[name]
-                        log.write(line, place, "SEEN", name, size, mod)
-                    for name in sorted(set(before) - set(current)):
+                    new_state = dict((n, before[n]) for n in current if n in before)
+                    for name in sorted(current - set(before)):
+                        new_state[name] = list(file_info(folder, name))
+                        log.write(line, place, "SEEN", name, *new_state[name])
+                    for name in sorted(set(before) - current):
                         size, mod = before[name]
                         log.write(line, place, "GONE", name, size, mod)
-                new_state = {n: list(v) for n, v in current.items()}
                 if before != new_state:
                     known[key] = new_state
                     dirty = True
+                if stop["now"]:
+                    break
+            if stop["now"]:
+                break
 
         if dirty:
             tmp = state_path + ".tmp"
@@ -226,7 +244,7 @@ def minutes_between(a, b):
 def tally(cfg, date_from, date_to, only_line, out_path):
     files = {}  # (line, name) -> info
     for r in read_logs(cfg["log_dir"], date_from, date_to):
-        if r["event"] not in ("SEEN", "ALREADY_THERE"):
+        if r["event"] not in ("SEEN", "ALREADY_THERE") or not r["file"]:
             continue
         if only_line and r["line"] != only_line:
             continue
@@ -373,8 +391,10 @@ def check(cfg):
     for line, folders in cfg["lines"].items():
         for place, folder in folders.items():
             try:
+                t0 = time.time()
                 n = len(list_files(folder, cfg["extensions"]))
-                print("  OK    %-12s %-8s %5d files  %s" % (line, place, n, folder))
+                took = time.time() - t0
+                print("  OK    %-12s %-8s %7d files  %5.1fs  %s" % (line, place, n, took, folder), flush=True)
             except OSError as err:
                 bad += 1
                 print("  FAIL  %-12s %-8s %s  (%s)" % (line, place, folder, err.strerror))
