@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""
+smt-file-audit: an independent witness for smt-monitor.
+
+It only LOOKS at folders (never copies, moves or deletes anything) and writes
+down when each file appears in and disappears from:
+    source  ->  dest1  ->  dest2  ->  MES-Archive
+
+Commands:
+    python3 file_audit.py watch                      keep watching and logging (run this all the time)
+    python3 file_audit.py tally  [--from D] [--to D] [--line NAME]
+                                                     one row per file: when it was seen in each place
+    python3 file_audit.py find   TEXT                every log line for files whose name contains TEXT
+
+Only the Python standard library is used (Python 3.6+).
+"""
+
+import argparse
+import configparser
+import csv
+import datetime as dt
+import json
+import os
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLACES = ["source", "dest1", "dest2", "archive"]
+LOG_FIELDS = ["time", "line", "place", "event", "file", "size_bytes", "file_modified", "note"]
+
+# Events written to the log:
+#   SEEN          file appeared in this folder
+#   GONE          file is no longer in this folder (moved or cleaned up)
+#   ALREADY_THERE file was already there when watching started for the first time (time not exact)
+#   FOLDER_ERROR  folder could not be read (share offline, path wrong, ...)
+#   FOLDER_OK     folder readable again
+#   START / STOP  the watcher itself started or stopped
+
+
+def now_str():
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config(path):
+    if not os.path.isfile(path):
+        sys.exit("Config file not found: %s (copy config.example.ini to config.ini)" % path)
+    cp = configparser.ConfigParser()
+    cp.read(path, encoding="utf-8")
+    s = cp["settings"] if cp.has_section("settings") else {}
+    cfg = {
+        "poll_seconds": float(s.get("poll_seconds", "5")),
+        "archive_poll_seconds": float(s.get("archive_poll_seconds", "30")),
+        "log_dir": os.path.join(HERE, s.get("log_dir", "audit-logs")),
+        "extensions": [e.strip().lower().lstrip(".") for e in s.get("extensions", "csv").split(",") if e.strip()],
+        "lines": {},
+    }
+    for sec in cp.sections():
+        if sec == "settings":
+            continue
+        folders = {p: cp[sec].get(p, "").strip() for p in PLACES}
+        folders = {p: f for p, f in folders.items() if f}
+        if "source" not in folders:
+            sys.exit("Line [%s] has no 'source' folder in the config" % sec)
+        cfg["lines"][sec] = folders
+    if not cfg["lines"]:
+        sys.exit("No lines in the config: add a [LINE_NAME] section")
+    return cfg
+
+
+# --------------------------------------------------------------------------- log writing
+
+class AuditLog:
+    """Appends events to audit-logs/audit-YYYY-MM-DD.csv (one file per day, opens fine in Excel)."""
+
+    def __init__(self, log_dir):
+        self.log_dir = log_dir
+        os.makedirs(log_dir, exist_ok=True)
+
+    def write(self, line, place, event, file="", size="", modified="", note=""):
+        stamp = now_str()
+        path = os.path.join(self.log_dir, "audit-%s.csv" % stamp[:10])
+        new = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            if new:
+                w.writerow(LOG_FIELDS)
+            w.writerow([stamp, line, place, event, file, size, modified, note])
+        print("%s  %-10s %-8s %-13s %s %s" % (stamp, line, place, event, file, note), flush=True)
+
+
+# --------------------------------------------------------------------------- watching
+
+def list_files(folder, extensions):
+    """Top-level files only (same as smt-monitor). Returns {name: (size, modified)}."""
+    out = {}
+    with os.scandir(folder) as it:
+        for e in it:
+            if e.name.startswith("."):
+                continue  # skip .smt-staging and other hidden things
+            if extensions and e.name.rsplit(".", 1)[-1].lower() not in extensions:
+                continue
+            try:
+                if not e.is_file():
+                    continue
+                st = e.stat()
+                mod = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                out[e.name] = (st.st_size, mod)
+            except OSError:
+                continue  # file vanished while listing
+    return out
+
+
+def watch(cfg):
+    log = AuditLog(cfg["log_dir"])
+    state_path = os.path.join(cfg["log_dir"], "state.json")
+    first_run = not os.path.exists(state_path)
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            known = json.load(fh)  # {"LM1|source": {"name": [size, modified]}}
+    except (OSError, ValueError):
+        known = {}
+
+    stop = {"now": False}
+
+    def on_signal(*_):
+        stop["now"] = True
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    log.write("-", "-", "START", note="watching %d line(s); first run=%s" % (len(cfg["lines"]), first_run))
+    folder_bad = set()
+    last_poll = {}
+    dirty = False
+
+    while not stop["now"]:
+        t = time.time()
+        for line, folders in cfg["lines"].items():
+            for place, folder in folders.items():
+                key = "%s|%s" % (line, place)
+                every = cfg["archive_poll_seconds"] if place == "archive" else cfg["poll_seconds"]
+                if t - last_poll.get(key, 0) < every:
+                    continue
+                last_poll[key] = t
+                try:
+                    current = list_files(folder, cfg["extensions"])
+                except OSError as err:
+                    if key not in folder_bad:
+                        folder_bad.add(key)
+                        log.write(line, place, "FOLDER_ERROR", note="%s: %s" % (folder, err))
+                    continue
+                if key in folder_bad:
+                    folder_bad.discard(key)
+                    log.write(line, place, "FOLDER_OK", note=folder)
+
+                before = known.get(key)
+                if before is None:
+                    # never listed this folder before: record what is already there
+                    event = "ALREADY_THERE" if first_run else "SEEN"
+                    for name, (size, mod) in sorted(current.items()):
+                        log.write(line, place, event, name, size, mod)
+                else:
+                    for name in sorted(set(current) - set(before)):
+                        size, mod = current[name]
+                        log.write(line, place, "SEEN", name, size, mod)
+                    for name in sorted(set(before) - set(current)):
+                        size, mod = before[name]
+                        log.write(line, place, "GONE", name, size, mod)
+                new_state = {n: list(v) for n, v in current.items()}
+                if before != new_state:
+                    known[key] = new_state
+                    dirty = True
+
+        if dirty:
+            tmp = state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(known, fh)
+            os.replace(tmp, state_path)
+            dirty = False
+        time.sleep(0.5)
+
+    log.write("-", "-", "STOP")
+
+
+# --------------------------------------------------------------------------- reading logs
+
+def read_logs(log_dir, date_from=None, date_to=None):
+    if not os.path.isdir(log_dir):
+        sys.exit("No logs yet in %s" % log_dir)
+    for fn in sorted(os.listdir(log_dir)):
+        if not (fn.startswith("audit-") and fn.endswith(".csv")):
+            continue
+        day = fn[6:16]
+        if date_from and day < date_from:
+            continue
+        if date_to and day > date_to:
+            continue
+        with open(os.path.join(log_dir, fn), newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                yield row
+
+
+def tally(cfg, date_from, date_to, only_line, out_path):
+    files = {}  # (line, name) -> info
+    for r in read_logs(cfg["log_dir"], date_from, date_to):
+        if r["event"] not in ("SEEN", "ALREADY_THERE"):
+            continue
+        if only_line and r["line"] != only_line:
+            continue
+        info = files.setdefault((r["line"], r["file"]), {"size": r["size_bytes"]})
+        col = r["place"]
+        if col not in info:  # keep first sighting
+            info[col] = r["time"] + (" (already there)" if r["event"] == "ALREADY_THERE" else "")
+
+    lines_cfg = cfg["lines"]
+    rows = []
+    for (line, name), info in sorted(files.items(), key=lambda kv: (kv[0][0], min(v for k, v in kv[1].items() if k in PLACES))):
+        expected = [p for p in PLACES if p in lines_cfg.get(line, {})] or PLACES
+        missing = [p for p in expected if p not in info]
+        # A file that is in MES-Archive was in source (smt-monitor moves it from there);
+        # if it was moved before the next look, the source sighting can be absent.
+        if "source" in missing and "archive" in info:
+            missing.remove("source")
+            note = "source not seen (moved before next look), but it is in archive"
+        else:
+            note = ""
+        status = "OK" if not missing else "MISSING: " + ", ".join(missing)
+        rows.append([line, name, info.get("size", "")] + [info.get(p, "") for p in PLACES] + [status, note])
+
+    header = ["line", "file", "size_bytes", "seen_in_source", "seen_in_dest1", "seen_in_dest2", "seen_in_archive", "status", "note"]
+    with open(out_path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(header)
+        w.writerows(rows)
+
+    # short summary on screen
+    print("Tally %s .. %s%s" % (date_from or "start", date_to or "now", (" line " + only_line) if only_line else ""))
+    by_line = {}
+    for r in rows:
+        s = by_line.setdefault(r[0], {"files": 0, "ok": 0, "source": 0, "dest1": 0, "dest2": 0, "archive": 0, "problems": []})
+        s["files"] += 1
+        for i, p in enumerate(PLACES):
+            if r[3 + i]:
+                s[p] += 1
+        if r[7] == "OK":
+            s["ok"] += 1
+        else:
+            s["problems"].append((r[1], r[7]))
+    for line, s in sorted(by_line.items()):
+        print("\n  %s: %d files | source %d | dest1 %d | dest2 %d | archive %d | complete %d"
+              % (line, s["files"], s["source"], s["dest1"], s["dest2"], s["archive"], s["ok"]))
+        for name, why in s["problems"][:50]:
+            print("     ! %s  -> %s" % (name, why))
+        if len(s["problems"]) > 50:
+            print("     ... %d more in the CSV" % (len(s["problems"]) - 50))
+    print("\nFull table: %s" % out_path)
+
+
+def find(cfg, text):
+    text = text.lower()
+    hits = 0
+    for r in read_logs(cfg["log_dir"]):
+        if text in r["file"].lower():
+            print("%s  %-10s %-8s %-13s %s  %s bytes" % (r["time"], r["line"], r["place"], r["event"], r["file"], r["size_bytes"]))
+            hits += 1
+    if not hits:
+        print("No file containing '%s' was ever seen in any watched folder." % text)
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description="Independent file log for smt-monitor (read-only).")
+    ap.add_argument("--config", default=os.path.join(HERE, "config.ini"))
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("watch", help="watch folders and log (run all the time)")
+    t = sub.add_parser("tally", help="table of every file and where/when it was seen")
+    t.add_argument("--from", dest="date_from", help="YYYY-MM-DD (default: today)")
+    t.add_argument("--to", dest="date_to", help="YYYY-MM-DD (default: same as --from)")
+    t.add_argument("--line", help="only this line, e.g. LM1")
+    t.add_argument("--out", help="CSV to write (default: audit-logs/tally-<from>_<to>.csv)")
+    f = sub.add_parser("find", help="history of one file (part of its name is enough)")
+    f.add_argument("text")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    if args.cmd == "watch":
+        watch(cfg)
+    elif args.cmd == "tally":
+        d_from = args.date_from or dt.date.today().isoformat()
+        d_to = args.date_to or d_from
+        out = args.out or os.path.join(cfg["log_dir"], "tally-%s_%s.csv" % (d_from, d_to))
+        tally(cfg, d_from, d_to, args.line, out)
+    elif args.cmd == "find":
+        find(cfg, args.text)
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

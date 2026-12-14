@@ -1,0 +1,78 @@
+# smt-file-audit
+
+A small, **read-only** witness that runs next to smt-monitor. It never copies, moves or
+deletes anything. It only lists folders and writes down when each file:
+
+- appears in **source** (the machine share),
+- appears in **dest1** and **dest2**,
+- appears in **MES-Archive**,
+- disappears from any of them.
+
+With this log you can show the plant team, file by file, what the machine produced and
+where it went. **If a file is not in the log, it never reached the source folder.**
+
+Needs only Python 3.6+ (no pip install).
+
+## Set up on the server
+
+```bash
+# copy this folder to the server, e.g. /home/panasoni-mes/smt-file-audit
+cp config.example.ini config.ini
+nano config.ini          # one [LINE] section per line, use the HOST paths (/mnt/..., not /app/...)
+python3 file_audit.py watch    # try it; Ctrl+C to stop
+```
+
+Keep it running all the time with systemd (starts again after a reboot):
+
+```bash
+sudo cp smt-file-audit.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now smt-file-audit
+journalctl -u smt-file-audit -f      # watch it live
+```
+
+## Logs
+
+`audit-logs/audit-YYYY-MM-DD.csv`: one file per day, opens in Excel.
+
+| column | meaning |
+|---|---|
+| time | when the audit saw it |
+| line | line name from config.ini |
+| place | source / dest1 / dest2 / archive |
+| event | SEEN, GONE, ALREADY_THERE (was there at first start), FOLDER_ERROR / FOLDER_OK (share offline/back), START / STOP |
+| file, size_bytes, file_modified | the file |
+
+`audit-logs/state.json` holds what is in each folder right now, so a restart does not log everything again.
+
+## Tally (for the plant team)
+
+```bash
+python3 file_audit.py tally                               # today, all lines
+python3 file_audit.py tally --from 2026-12-14 --to 2026-12-15 --line LM1
+```
+
+This prints a summary and writes `audit-logs/tally-<from>_<to>.csv`, with one row per file
+showing when it was seen in source, dest1, dest2 and archive. The status is `OK` or `MISSING: ...`.
+
+How to read it:
+- **OK**: the file went everywhere.
+- **"source not seen, but it is in archive"**: smt-monitor moved it before the next look. That is still fine, because only files from source end up in the archive.
+- **MISSING: dest1, dest2**: the file was in source or archive but was never copied. That is our problem, so check it.
+- **A file not in the tally at all**: it never appeared in source, so the machine did not write it.
+- Files that are still waiting in source at the end of the range show as missing. Use a range that ends a bit later.
+
+Find one file the plant team is asking about (part of the name is enough):
+
+```bash
+python3 file_audit.py find 20261214_0930
+```
+
+## Notes
+
+- Polls source/dest1/dest2 every 5 s and MES-Archive every 30 s (`config.ini`). smt-monitor waits 60 s after copying before it archives, so 5 s is enough to catch files in source.
+- Top-level files only, hidden files skipped (`.smt-staging`), same as smt-monitor.
+
+## Change log
+
+- 2026-12-14: first version: watch, tally, find; systemd unit.
