@@ -15,6 +15,9 @@ Needs only Python 3.6+ (no pip install).
 
 ## Set up on the server
 
+For LM1–LM4 on 3001-sr-mesgw a ready config exists: `cp config.lm.ini config.ini`, then `check` and `watch`.
+
+
 ```bash
 # 1. copy this folder to the server, e.g. ~/smt-file-audit
 # 2. make config.ini from smt-monitor's own config (find it with: sudo docker inspect <container> | grep config)
@@ -39,17 +42,23 @@ journalctl -u smt-file-audit -f      # watch it live
 
 ## Logs
 
-`audit-logs/audit-YYYY-MM-DD.csv`: one file per day, opens in Excel.
+One folder per line, one CSV per day (opens in Excel):
+
+```
+audit-logs/
+  LMM2/LMM2_2026-12-15.csv                    every event for that line that day
+  LMM2/tally_LMM2_2026-12-15_2026-12-15.csv   one row per file (made by `tally`)
+  _watcher/_watcher_2026-12-15.csv            watcher START / STOP
+  state.json                                  what is in each folder now (so a restart does not log everything again)
+```
 
 | column | meaning |
 |---|---|
 | time | when the audit saw it |
 | line | line name from config.ini |
 | place | source / dest1 / dest2 / archive |
-| event | SEEN, GONE, ALREADY_THERE (was there at first start), FOLDER_ERROR / FOLDER_OK (share offline/back), START / STOP |
-| file, size_bytes, file_modified | the file |
-
-`audit-logs/state.json` holds what is in each folder right now, so a restart does not log everything again.
+| event | SEEN, GONE, ALREADY_THERE (was there at first start), FOLDER_ERROR / FOLDER_OK (share offline/back) |
+| file, size_bytes, file_modified | the file (file_modified = when the machine wrote it) |
 
 ## Tally (for the plant team)
 
@@ -58,8 +67,9 @@ python3 file_audit.py tally                               # today, all lines
 python3 file_audit.py tally --from 2026-12-14 --to 2026-12-15 --line LM1
 ```
 
-This prints a summary and writes `audit-logs/tally-<from>_<to>.csv`, with one row per file
-showing when it was seen in source, dest1, dest2 and archive. The status is `OK` or `MISSING: ...`.
+This prints a summary and writes one table per line, `audit-logs/<LINE>/tally_<LINE>_<from>_<to>.csv`,
+with one row per file: when it was seen in source, dest1, dest2 and archive, `minutes_source_to_dest1`,
+and a status of `OK` or `MISSING: ...`. Files slower than 10 minutes are listed as `SLOW` on screen.
 
 How to read it:
 - **OK**: the file went everywhere.
@@ -83,3 +93,4 @@ python3 file_audit.py find 20261214_0930
 
 - 2026-12-14: first version: watch, tally, find; systemd unit.
 - 2026-12-14: `import` (config.ini from smt-monitor config.yaml), `check` (test folders); fix: comments after values in config.ini.
+- 2026-12-14: one CSV per line per day (`audit-logs/<LINE>/`), tally per line with `minutes_source_to_dest1` and SLOW flag, `config.lm.ini` for LM1–LM4, import skips `enabled: false`.

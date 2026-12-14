@@ -27,6 +27,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLACES = ["source", "dest1", "dest2", "archive"]
+SLOW_MINUTES = 10  # tally flags files that took longer than this from source to dest1
 LOG_FIELDS = ["time", "line", "place", "event", "file", "size_bytes", "file_modified", "note"]
 
 # Events written to the log:
@@ -74,7 +75,8 @@ def load_config(path):
 # --------------------------------------------------------------------------- log writing
 
 class AuditLog:
-    """Appends events to audit-logs/audit-YYYY-MM-DD.csv (one file per day, opens fine in Excel)."""
+    """Appends events to audit-logs/<LINE>/<LINE>_YYYY-MM-DD.csv: one CSV per line per day (opens in Excel).
+    Events of the watcher itself (START/STOP) go to audit-logs/_watcher/."""
 
     def __init__(self, log_dir):
         self.log_dir = log_dir
@@ -82,7 +84,9 @@ class AuditLog:
 
     def write(self, line, place, event, file="", size="", modified="", note=""):
         stamp = now_str()
-        path = os.path.join(self.log_dir, "audit-%s.csv" % stamp[:10])
+        folder = line if line != "-" else "_watcher"
+        os.makedirs(os.path.join(self.log_dir, folder), exist_ok=True)
+        path = os.path.join(self.log_dir, folder, "%s_%s.csv" % (folder, stamp[:10]))
         new = not os.path.exists(path)
         with open(path, "a", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
@@ -191,17 +195,32 @@ def watch(cfg):
 def read_logs(log_dir, date_from=None, date_to=None):
     if not os.path.isdir(log_dir):
         sys.exit("No logs yet in %s" % log_dir)
-    for fn in sorted(os.listdir(log_dir)):
-        if not (fn.startswith("audit-") and fn.endswith(".csv")):
+    paths = []
+    for folder in sorted(os.listdir(log_dir)):
+        sub = os.path.join(log_dir, folder)
+        if not os.path.isdir(sub) or folder == "_watcher":
             continue
-        day = fn[6:16]
-        if date_from and day < date_from:
-            continue
-        if date_to and day > date_to:
-            continue
-        with open(os.path.join(log_dir, fn), newline="", encoding="utf-8") as fh:
+        for fn in os.listdir(sub):
+            # event logs are <LINE>_YYYY-MM-DD.csv (tally_*.csv files are reports, skip them)
+            if fn.startswith("tally_") or not fn.endswith(".csv") or not fn.startswith(folder + "_"):
+                continue
+            day = fn[-14:-4]
+            if (date_from and day < date_from) or (date_to and day > date_to):
+                continue
+            paths.append((day, os.path.join(sub, fn)))
+    for _, path in sorted(paths):
+        with open(path, newline="", encoding="utf-8") as fh:
             for row in csv.DictReader(fh):
                 yield row
+
+
+def minutes_between(a, b):
+    """Minutes from time string a to b ('YYYY-MM-DD HH:MM:SS...'), or '' if either is missing."""
+    if not a or not b:
+        return ""
+    fmt = "%Y-%m-%d %H:%M:%S"
+    d = dt.datetime.strptime(b[:19], fmt) - dt.datetime.strptime(a[:19], fmt)
+    return round(d.total_seconds() / 60, 1)
 
 
 def tally(cfg, date_from, date_to, only_line, out_path):
@@ -229,13 +248,23 @@ def tally(cfg, date_from, date_to, only_line, out_path):
         else:
             note = ""
         status = "OK" if not missing else "MISSING: " + ", ".join(missing)
-        rows.append([line, name, info.get("size", "")] + [info.get(p, "") for p in PLACES] + [status, note])
+        rows.append([line, name, info.get("size", "")] + [info.get(p, "") for p in PLACES]
+                    + [minutes_between(info.get("source", ""), info.get("dest1", "")), status, note])
 
-    header = ["line", "file", "size_bytes", "seen_in_source", "seen_in_dest1", "seen_in_dest2", "seen_in_archive", "status", "note"]
-    with open(out_path, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(header)
-        w.writerows(rows)
+    header = ["line", "file", "size_bytes", "seen_in_source", "seen_in_dest1", "seen_in_dest2", "seen_in_archive",
+              "minutes_source_to_dest1", "status", "note"]
+    # one tally CSV per line: audit-logs/<LINE>/tally_<LINE>_<from>_<to>.csv (or one file if --out is given)
+    groups = {}
+    for r in rows:
+        groups.setdefault(r[0], []).append(r)
+    targets = {out_path: rows} if out_path else {
+        os.path.join(cfg["log_dir"], line, "tally_%s_%s_%s.csv" % (line, date_from, date_to)): grp
+        for line, grp in groups.items()}
+    for path, grp in targets.items():
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(header)
+            w.writerows(grp)
 
     # short summary on screen
     print("Tally %s .. %s%s" % (date_from or "start", date_to or "now", (" line " + only_line) if only_line else ""))
@@ -246,10 +275,12 @@ def tally(cfg, date_from, date_to, only_line, out_path):
         for i, p in enumerate(PLACES):
             if r[3 + i]:
                 s[p] += 1
-        if r[7] == "OK":
+        if r[8] == "OK":
             s["ok"] += 1
         else:
-            s["problems"].append((r[1], r[7]))
+            s["problems"].append((r[1], r[8]))
+        if r[7] != "" and r[7] > SLOW_MINUTES:
+            s["problems"].append((r[1], "SLOW: %s min from source to dest1" % r[7]))
     for line, s in sorted(by_line.items()):
         print("\n  %s: %d files | source %d | dest1 %d | dest2 %d | archive %d | complete %d"
               % (line, s["files"], s["source"], s["dest1"], s["dest2"], s["archive"], s["ok"]))
@@ -257,7 +288,9 @@ def tally(cfg, date_from, date_to, only_line, out_path):
             print("     ! %s  -> %s" % (name, why))
         if len(s["problems"]) > 50:
             print("     ... %d more in the CSV" % (len(s["problems"]) - 50))
-    print("\nFull table: %s" % out_path)
+    print("\nTables written:")
+    for path in targets:
+        print("  " + path)
 
 
 def find(cfg, text):
@@ -317,6 +350,8 @@ def import_config(yaml_path, out_path):
     ]
     used = set()
     for m in mounts:
+        if m.get("enabled", "true").lower() == "false":
+            continue
         name = m.get("name") or m.get("id") or "mount"
         if name in used:
             name = "%s_%s" % (name, m.get("id", len(used)))
@@ -357,7 +392,7 @@ def main():
     t.add_argument("--from", dest="date_from", help="YYYY-MM-DD (default: today)")
     t.add_argument("--to", dest="date_to", help="YYYY-MM-DD (default: same as --from)")
     t.add_argument("--line", help="only this line, e.g. LM1")
-    t.add_argument("--out", help="CSV to write (default: audit-logs/tally-<from>_<to>.csv)")
+    t.add_argument("--out", help="one CSV for all lines (default: one per line, audit-logs/<LINE>/tally_<LINE>_<from>_<to>.csv)")
     f = sub.add_parser("find", help="history of one file (part of its name is enough)")
     f.add_argument("text")
     im = sub.add_parser("import", help="make config.ini from smt-monitor's config.yaml")
@@ -376,8 +411,7 @@ def main():
     elif args.cmd == "tally":
         d_from = args.date_from or dt.date.today().isoformat()
         d_to = args.date_to or d_from
-        out = args.out or os.path.join(cfg["log_dir"], "tally-%s_%s.csv" % (d_from, d_to))
-        tally(cfg, d_from, d_to, args.line, out)
+        tally(cfg, d_from, d_to, args.line, args.out)
     elif args.cmd == "find":
         find(cfg, args.text)
     else:
