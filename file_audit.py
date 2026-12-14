@@ -147,6 +147,13 @@ def watch(cfg):
     folder_bad = set()
     last_poll = {}
     dirty = False
+    last_save = 0.0
+
+    def save_state():
+        tmp = state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(known, fh, separators=(",", ":"))
+        os.replace(tmp, state_path)
 
     while not stop["now"]:
         t = time.time()
@@ -197,14 +204,14 @@ def watch(cfg):
             if stop["now"]:
                 break
 
-        if dirty:
-            tmp = state_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(known, fh)
-            os.replace(tmp, state_path)
-            dirty = False
+        # state.json can hold 200k+ archive names: save at most once a minute (and on stop)
+        if dirty and time.time() - last_save >= 60:
+            save_state()
+            dirty, last_save = False, time.time()
         time.sleep(0.5)
 
+    if dirty:
+        save_state()
     log.write("-", "-", "STOP")
 
 
