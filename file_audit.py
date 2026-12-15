@@ -16,11 +16,13 @@ Only the Python standard library is used (Python 3.6+).
 """
 
 import argparse
+import glob
 import configparser
 import csv
 import datetime as dt
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -28,7 +30,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLACES = ["source", "dest1", "dest2", "archive"]
-SLOW_MINUTES = 10  # tally flags files that took longer than this from source to dest1
+SLOW_MINUTES = 10
+SMT_LOG_DEFAULT = "/mnt/miraieproapp/service-logs/driver/smtFC/app.log*"  # tally flags files that took longer than this from source to dest1
 LOG_FIELDS = ["time", "line", "place", "event", "file", "size_bytes", "file_modified", "note"]
 
 # Events written to the log:
@@ -272,7 +275,53 @@ def minutes_between(a, b):
     return round(d.total_seconds() / 60, 1)
 
 
-def tally(cfg, date_from, date_to, only_line, out_path):
+def seconds_between(a, b):
+    """Seconds from time string a to b, or '' if either is missing."""
+    if not a or not b:
+        return ""
+    fmt = "%Y-%m-%d %H:%M:%S"
+    return int((dt.datetime.strptime(b[:19], fmt) - dt.datetime.strptime(a[:19], fmt)).total_seconds())
+
+
+def smt_archived_names(pattern, date_from, date_to):
+    """Names smt-monitor itself archived, from its app.log ('Archived file for mount X: path').
+    Returns {(mount, file name)}, or None if no log is found. app.log-YYYY-MM-DD holds the day before
+    (UTC), so read the rotated files from date_from to date_to + 2 days, plus the live app.log."""
+    paths = sorted(glob.glob(pattern))
+    if not paths:
+        return None
+    d0 = dt.date.fromisoformat(date_from)
+    d1 = dt.date.fromisoformat(date_to) + dt.timedelta(days=2)
+    use = []
+    for path in paths:
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(path))
+        if not m or d0 <= dt.date.fromisoformat(m.group(1)) <= d1:
+            use.append(path)
+    found = set()
+    rx = re.compile(r"Archived file for mount (\S+): (.+)$")
+    for path in use:
+        print("  reading smt-monitor log %s" % path, flush=True)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if "Archived file for mount" not in ln:
+                    continue
+                m = rx.search(ln.rstrip())
+                if m:
+                    found.add((m.group(1), os.path.basename(m.group(2).strip())))
+    return found
+
+
+# What happened to a file, in plain words (the plant takes files out of MES-Archive, so a missing
+# archive sighting is no problem: what counts is whether we copied it to dest1/dest2).
+RESULT_HELP = {
+    "COPIED": "copied to dest1 and dest2",
+    "PARTLY_COPIED": "copied to only one of dest1/dest2",
+    "NOT_COPIED_MOVED_TO_ARCHIVE": "never reached dest1/dest2; it went to MES-Archive without us",
+    "NOT_COPIED_YET": "seen only in source (still waiting, or removed by someone else)",
+}
+
+
+def tally(cfg, date_from, date_to, only_line, out_path, smt_log):
     files = {}  # (line, name) -> info
     for r in read_logs(cfg["log_dir"], date_from, date_to):
         if r["event"] not in ("SEEN", "ALREADY_THERE") or not r["file"]:
@@ -284,24 +333,43 @@ def tally(cfg, date_from, date_to, only_line, out_path):
         if col not in info:  # keep first sighting
             info[col] = r["time"] + (" (already there)" if r["event"] == "ALREADY_THERE" else "")
 
+    smt = None
+    if smt_log:
+        smt = smt_archived_names(smt_log, date_from, date_to)
+        if smt is None:
+            print("  (no smt-monitor log found at %s: column smt_monitor_archived left empty)" % smt_log)
+
     lines_cfg = cfg["lines"]
     rows = []
     for (line, name), info in sorted(files.items(), key=lambda kv: (kv[0][0], min(v for k, v in kv[1].items() if k in PLACES))):
-        expected = [p for p in PLACES if p in lines_cfg.get(line, {})] or PLACES
-        missing = [p for p in expected if p not in info]
-        # A file that is in MES-Archive was in source (smt-monitor moves it from there);
-        # if it was moved before the next look, the source sighting can be absent.
-        if "source" in missing and "archive" in info:
-            missing.remove("source")
-            note = "source not seen (moved before next look), but it is in archive"
+        has = lambda p: p in info
+        want_dests = [p for p in ("dest1", "dest2") if p in lines_cfg.get(line, {})] or ["dest1", "dest2"]
+        got = [p for p in want_dests if has(p)]
+        if len(got) == len(want_dests):
+            result = "COPIED"
+        elif got:
+            result = "PARTLY_COPIED"
+        elif has("archive"):
+            result = "NOT_COPIED_MOVED_TO_ARCHIVE"
         else:
-            note = ""
-        status = "OK" if not missing else "MISSING: " + ", ".join(missing)
+            result = "NOT_COPIED_YET"
+        by_smt = "" if smt is None else ("yes" if (line, name) in smt else "no")
+        note = RESULT_HELP[result]
+        if result == "NOT_COPIED_MOVED_TO_ARCHIVE":
+            gap = seconds_between(info.get("source", ""), info.get("archive", ""))
+            note += ("; in archive %s s after it was seen in source" % gap) if gap != "" else "; never seen in source"
+            if by_smt == "no":
+                note += "; smt-monitor did not archive it"
+        elif has("archive") and by_smt == "no":
+            note += "; but moved to MES-Archive by someone else (smt-monitor did not archive it)"
         rows.append([line, name, info.get("size", "")] + [info.get(p, "") for p in PLACES]
-                    + [minutes_between(info.get("source", ""), info.get("dest1", "")), status, note])
+                    + [minutes_between(info.get("source", ""), info.get("dest1", "")),
+                       seconds_between(info.get("source", ""), info.get("archive", "")),
+                       by_smt, result, note])
 
     header = ["line", "file", "size_bytes", "seen_in_source", "seen_in_dest1", "seen_in_dest2", "seen_in_archive",
-              "minutes_source_to_dest1", "status", "note"]
+              "minutes_source_to_dest1", "seconds_source_to_archive", "smt_monitor_archived", "result", "note"]
+    I_MIN, I_RESULT = 7, 10
     # one tally CSV per line: audit-logs/<LINE>/tally_<LINE>_<from>_<to>.csv (or one file if --out is given)
     groups = {}
     for r in rows:
@@ -319,24 +387,29 @@ def tally(cfg, date_from, date_to, only_line, out_path):
     print("Tally %s .. %s%s" % (date_from or "start", date_to or "now", (" line " + only_line) if only_line else ""))
     by_line = {}
     for r in rows:
-        s = by_line.setdefault(r[0], {"files": 0, "ok": 0, "source": 0, "dest1": 0, "dest2": 0, "archive": 0, "problems": []})
+        s = by_line.setdefault(r[0], {"files": 0, "source": 0, "dest1": 0, "dest2": 0, "archive": 0,
+                                      "results": {}, "problems": [], "slow": 0})
         s["files"] += 1
         for i, p in enumerate(PLACES):
             if r[3 + i]:
                 s[p] += 1
-        if r[8] == "OK":
-            s["ok"] += 1
-        else:
-            s["problems"].append((r[1], r[8]))
-        if r[7] != "" and r[7] > SLOW_MINUTES:
-            s["problems"].append((r[1], "SLOW: %s min from source to dest1" % r[7]))
+        s["results"][r[I_RESULT]] = s["results"].get(r[I_RESULT], 0) + 1
+        if r[I_RESULT] != "COPIED":
+            s["problems"].append((r[1], r[I_RESULT], r[-1]))
+        if r[I_MIN] != "" and r[I_MIN] > SLOW_MINUTES:
+            s["slow"] += 1
     for line, s in sorted(by_line.items()):
-        print("\n  %s: %d files | source %d | dest1 %d | dest2 %d | archive %d | complete %d"
-              % (line, s["files"], s["source"], s["dest1"], s["dest2"], s["archive"], s["ok"]))
-        for name, why in s["problems"][:50]:
-            print("     ! %s  -> %s" % (name, why))
-        if len(s["problems"]) > 50:
-            print("     ... %d more in the CSV" % (len(s["problems"]) - 50))
+        print("\n  %s: %d files | seen in source %d | dest1 %d | dest2 %d | archive %d"
+              % (line, s["files"], s["source"], s["dest1"], s["dest2"], s["archive"]))
+        for res in RESULT_HELP:
+            if s["results"].get(res):
+                print("     %-28s %5d   (%s)" % (res, s["results"][res], RESULT_HELP[res]))
+        if s["slow"]:
+            print("     SLOW (> %d min to dest1)        %5d" % (SLOW_MINUTES, s["slow"]))
+        for name, res, note in s["problems"][:20]:
+            print("       ! %s  %s: %s" % (name, res, note))
+        if len(s["problems"]) > 20:
+            print("       ... %d more in the CSV" % (len(s["problems"]) - 20))
     print("\nTables written:")
     for path in targets:
         print("  " + path)
@@ -443,6 +516,8 @@ def main():
     t.add_argument("--from", dest="date_from", help="YYYY-MM-DD (default: today)")
     t.add_argument("--to", dest="date_to", help="YYYY-MM-DD (default: same as --from)")
     t.add_argument("--line", help="only this line, e.g. LM1")
+    t.add_argument("--smt-log", default=SMT_LOG_DEFAULT,
+                   help="smt-monitor app.log files to cross-check (glob); '' to skip. Default: %(default)s")
     t.add_argument("--out", help="one CSV for all lines (default: one per line, audit-logs/<LINE>/tally_<LINE>_<from>_<to>.csv)")
     f = sub.add_parser("find", help="history of one file (part of its name is enough)")
     f.add_argument("text")
@@ -462,7 +537,7 @@ def main():
     elif args.cmd == "tally":
         d_from = args.date_from or dt.date.today().isoformat()
         d_to = args.date_to or d_from
-        tally(cfg, d_from, d_to, args.line, args.out)
+        tally(cfg, d_from, d_to, args.line, args.out, args.smt_log)
     elif args.cmd == "find":
         find(cfg, args.text)
     else:

@@ -69,14 +69,19 @@ python3 file_audit.py tally --from 2026-12-14 --to 2026-12-15 --line LM1
 
 This prints a summary and writes one table per line, `audit-logs/<LINE>/tally_<LINE>_<from>_<to>.csv`,
 with one row per file: when it was seen in source, dest1, dest2 and archive, `minutes_source_to_dest1`,
-and a status of `OK` or `MISSING: ...`. Files slower than 10 minutes are listed as `SLOW` on screen.
+`seconds_source_to_archive`, `smt_monitor_archived` and a `result`.
 
-How to read it:
-- **OK**: the file went everywhere.
-- **"source not seen, but it is in archive"**: smt-monitor moved it before the next look. That is still fine, because only files from source end up in the archive.
-- **MISSING: dest1, dest2**: the file was in source or archive but was never copied. That is our problem, so check it.
-- **A file not in the tally at all**: it never appeared in source, so the machine did not write it.
-- Files that are still waiting in source at the end of the range show as missing. Use a range that ends a bit later.
+`smt_monitor_archived` (yes/no) comes from smt-monitor's own log (`Archived file for mount X: ...`).
+By default it reads `/mnt/miraieproapp/service-logs/driver/smtFC/app.log*` (only the days needed);
+use `--smt-log ''` to skip it or `--smt-log 'other/path/app.log*'` for another place.
+
+The `result` column:
+- **COPIED**: copied to dest1 and dest2. This is all we owe. A missing archive sighting is fine: the plant takes files out of MES-Archive within about a minute.
+- **PARTLY_COPIED**: in only one of dest1/dest2.
+- **NOT_COPIED_MOVED_TO_ARCHIVE**: never reached dest1/dest2, but showed up in MES-Archive. smt-monitor only archives *after* copying (see the smt-monitor code, `worker.rs` / `archive.rs`), so something else moved it there. The note says how many seconds after source it appeared, and whether smt-monitor's log has it.
+- **NOT_COPIED_YET**: seen only in source (still waiting at the end of the range, or removed by someone else). Use a range that ends a bit later.
+- A file not in the tally at all never appeared in any watched folder.
+- A COPIED file with `smt_monitor_archived = no` but seen in archive was also moved to MES-Archive by someone else (smt-monitor's own move then fails with "No such file or directory").
 
 Find one file the plant team is asking about (part of the name is enough):
 
@@ -97,3 +102,4 @@ python3 file_audit.py find 20261214_0930
 - 2026-12-14: fast on huge folders (names only, stat only new files); first start writes one ALREADY_THERE summary per dest/archive folder; check shows time per folder.
 - 2026-12-14: one CSV per line per day (`audit-logs/<LINE>/`), tally per line with `minutes_source_to_dest1` and SLOW flag, `config.lm.ini` for LM1–LM4, import skips `enabled: false`.
 - 2026-12-15: each folder is checked in its own thread (LM4's slow archive no longer delays the others); `archive_poll_seconds` can be set per line; LM config: poll 2 s, LMM1–LMM3 archive every 5 s (those archives are emptied within ~1 min, so 60 s missed about half the files).
+\n- 2026-12-15: tally gives a plain `result` per file (COPIED / PARTLY_COPIED / NOT_COPIED_MOVED_TO_ARCHIVE / NOT_COPIED_YET) instead of OK/MISSING (archive gaps are not a problem: the plant takes files out of MES-Archive); new columns `seconds_source_to_archive` and `smt_monitor_archived` (read from smt-monitor's app.log, option `--smt-log`).\n
