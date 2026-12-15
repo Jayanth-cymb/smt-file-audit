@@ -114,3 +114,4 @@ python3 file_audit.py find 20261214_0930
 
 - 2026-12-15: tally gives a plain `result` per file (COPIED / PARTLY_COPIED / NOT_COPIED_MOVED_TO_ARCHIVE / NOT_COPIED_YET) instead of OK/MISSING (archive gaps are not a problem: the plant takes files out of MES-Archive); new columns `seconds_source_to_archive` and `smt_monitor_archived` (read from smt-monitor's app.log, option `--smt-log`).
 - 2026-12-15: `report.sh`: daily proof report (counts per result, files moved to MES-Archive without copy with times and gap, copied files archived by someone else).
+- 2026-12-15: tally also reads the day before, so a file copied before midnight and archived after it is no longer shown as NOT_COPIED; a file belongs to the day it was first seen.

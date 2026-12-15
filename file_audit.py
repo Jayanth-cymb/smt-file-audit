@@ -323,7 +323,10 @@ RESULT_HELP = {
 
 def tally(cfg, date_from, date_to, only_line, out_path, smt_log):
     files = {}  # (line, name) -> info
-    for r in read_logs(cfg["log_dir"], date_from, date_to):
+    # also read the day before, so a file copied at 23:59 and archived at 00:00 is not shown as "not copied";
+    # only files first seen inside the range are reported
+    day_before = (dt.date.fromisoformat(date_from) - dt.timedelta(days=1)).isoformat()
+    for r in read_logs(cfg["log_dir"], day_before, date_to):
         if r["event"] not in ("SEEN", "ALREADY_THERE") or not r["file"]:
             continue
         if only_line and r["line"] != only_line:
@@ -332,6 +335,8 @@ def tally(cfg, date_from, date_to, only_line, out_path, smt_log):
         col = r["place"]
         if col not in info:  # keep first sighting
             info[col] = r["time"] + (" (already there)" if r["event"] == "ALREADY_THERE" else "")
+    files = {k: v for k, v in files.items()
+             if min(t[:10] for p, t in v.items() if p in PLACES) >= date_from}
 
     smt = None
     if smt_log:
