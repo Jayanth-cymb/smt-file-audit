@@ -23,6 +23,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +59,7 @@ def load_config(path):
         "log_dir": os.path.join(HERE, s.get("log_dir", "audit-logs")),
         "extensions": [e.strip().lower().lstrip(".") for e in s.get("extensions", "csv").split(",") if e.strip()],
         "lines": {},
+        "line_archive_poll": {},  # per-line archive_poll_seconds override
     }
     for sec in cp.sections():
         if sec == "settings":
@@ -67,6 +69,8 @@ def load_config(path):
         if "source" not in folders:
             sys.exit("Line [%s] has no 'source' folder in the config" % sec)
         cfg["lines"][sec] = folders
+        if cp[sec].get("archive_poll_seconds", "").strip():
+            cfg["line_archive_poll"][sec] = float(cp[sec]["archive_poll_seconds"])
     if not cfg["lines"]:
         sys.exit("No lines in the config: add a [LINE_NAME] section")
     return cfg
@@ -144,10 +148,8 @@ def watch(cfg):
     signal.signal(signal.SIGTERM, on_signal)
 
     log.write("-", "-", "START", note="watching %d line(s); first run=%s" % (len(cfg["lines"]), first_run))
-    folder_bad = set()
-    last_poll = {}
-    dirty = False
-    last_save = 0.0
+    lock = threading.Lock()  # guards `known`, the CSV files and state.json
+    dirty = {"v": False}
 
     def save_state():
         tmp = state_path + ".tmp"
@@ -155,64 +157,86 @@ def watch(cfg):
             json.dump(known, fh, separators=(",", ":"))
         os.replace(tmp, state_path)
 
-    while not stop["now"]:
-        t = time.time()
-        for line, folders in cfg["lines"].items():
-            for place, folder in folders.items():
-                key = "%s|%s" % (line, place)
-                every = cfg["archive_poll_seconds"] if place == "archive" else cfg["poll_seconds"]
-                if t - last_poll.get(key, 0) < every:
-                    continue
-                last_poll[key] = t
-                try:
-                    current = list_files(folder, cfg["extensions"])
-                except OSError as err:
-                    if key not in folder_bad:
-                        folder_bad.add(key)
+    def poll_folder(line, place, folder, every):
+        """One thread per folder, so a slow folder (LM4's 200k-file archive) never delays the others."""
+        key = "%s|%s" % (line, place)
+        bad = False
+        while not stop["now"]:
+            t0 = time.time()
+            try:
+                current = list_files(folder, cfg["extensions"])
+            except OSError as err:
+                if not bad:
+                    bad = True
+                    with lock:
                         log.write(line, place, "FOLDER_ERROR", note="%s: %s" % (folder, err))
-                    continue
-                if key in folder_bad:
-                    folder_bad.discard(key)
-                    log.write(line, place, "FOLDER_OK", note=folder)
-
-                before = known.get(key)
+                current = None
+            if current is not None:
+                with lock:
+                    if bad:
+                        bad = False
+                        log.write(line, place, "FOLDER_OK", note=folder)
+                    before = known.get(key)
                 if before is None:
                     # never listed this folder before: record what is already there
                     if first_run and place != "source":
                         # dest/archive can hold thousands of old files: one summary line, no per-file rows
-                        log.write(line, place, "ALREADY_THERE", note="%d files already in %s" % (len(current), folder))
                         new_state = {n: ["", ""] for n in current}
+                        with lock:
+                            log.write(line, place, "ALREADY_THERE", note="%d files already in %s" % (len(current), folder))
                     else:
                         event = "ALREADY_THERE" if first_run else "SEEN"
                         new_state = {}
                         for name in sorted(current):
                             new_state[name] = list(file_info(folder, name))
-                            log.write(line, place, event, name, *new_state[name])
+                            with lock:
+                                log.write(line, place, event, name, *new_state[name])
                 else:
                     new_state = dict((n, before[n]) for n in current if n in before)
                     for name in sorted(current - set(before)):
                         new_state[name] = list(file_info(folder, name))
-                        log.write(line, place, "SEEN", name, *new_state[name])
-                    for name in sorted(set(before) - current):
-                        size, mod = before[name]
-                        log.write(line, place, "GONE", name, size, mod)
+                        with lock:
+                            log.write(line, place, "SEEN", name, *new_state[name])
+                    with lock:
+                        for name in sorted(set(before) - current):
+                            size, mod = before[name]
+                            log.write(line, place, "GONE", name, size, mod)
                 if before != new_state:
-                    known[key] = new_state
-                    dirty = True
-                if stop["now"]:
-                    break
-            if stop["now"]:
-                break
+                    with lock:
+                        known[key] = new_state
+                        dirty["v"] = True
+            # wait until the next poll, but wake up quickly on stop
+            while not stop["now"] and time.time() - t0 < every:
+                time.sleep(0.2)
 
-        # state.json can hold 200k+ archive names: save at most once a minute (and on stop)
-        if dirty and time.time() - last_save >= 60:
-            save_state()
-            dirty, last_save = False, time.time()
+    threads = []
+    for line, folders in cfg["lines"].items():
+        for place, folder in folders.items():
+            if place == "archive":
+                every = cfg["line_archive_poll"].get(line, cfg["archive_poll_seconds"])
+            else:
+                every = cfg["poll_seconds"]
+            th = threading.Thread(target=poll_folder, args=(line, place, folder, every), daemon=True)
+            th.start()
+            threads.append(th)
+
+    # state.json can hold 200k+ archive names: save at most once a minute (and on stop)
+    last_save = time.time()
+    while not stop["now"]:
         time.sleep(0.5)
+        if time.time() - last_save >= 60:
+            with lock:
+                if dirty["v"]:
+                    save_state()
+                    dirty["v"] = False
+            last_save = time.time()
 
-    if dirty:
-        save_state()
-    log.write("-", "-", "STOP")
+    for th in threads:
+        th.join(timeout=30)
+    with lock:
+        if dirty["v"]:
+            save_state()
+        log.write("-", "-", "STOP")
 
 
 # --------------------------------------------------------------------------- reading logs
