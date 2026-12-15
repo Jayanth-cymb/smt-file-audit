@@ -83,6 +83,15 @@ The `result` column:
 - A file not in the tally at all never appeared in any watched folder.
 - A COPIED file with `smt_monitor_archived = no` but seen in archive was also moved to MES-Archive by someone else (smt-monitor's own move then fails with "No such file or directory").
 
+**Daily proof report** (runs the tally and prints the tables for the plant team):
+
+```bash
+./report.sh                          # today, all lines
+./report.sh 2026-12-16               # one day
+./report.sh 2026-12-16 LMM2          # one day, one line
+./report.sh 2026-12-14 2026-12-16 LMM2   # a range
+```
+
 Find one file the plant team is asking about (part of the name is enough):
 
 ```bash
@@ -104,3 +113,4 @@ python3 file_audit.py find 20261214_0930
 - 2026-12-15: each folder is checked in its own thread (LM4's slow archive no longer delays the others); `archive_poll_seconds` can be set per line; LM config: poll 2 s, LMM1–LMM3 archive every 5 s (those archives are emptied within ~1 min, so 60 s missed about half the files).
 
 - 2026-12-15: tally gives a plain `result` per file (COPIED / PARTLY_COPIED / NOT_COPIED_MOVED_TO_ARCHIVE / NOT_COPIED_YET) instead of OK/MISSING (archive gaps are not a problem: the plant takes files out of MES-Archive); new columns `seconds_source_to_archive` and `smt_monitor_archived` (read from smt-monitor's app.log, option `--smt-log`).
+- 2026-12-15: `report.sh`: daily proof report (counts per result, files moved to MES-Archive without copy with times and gap, copied files archived by someone else).
