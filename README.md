@@ -102,4 +102,5 @@ python3 file_audit.py find 20261214_0930
 - 2026-12-14: fast on huge folders (names only, stat only new files); first start writes one ALREADY_THERE summary per dest/archive folder; check shows time per folder.
 - 2026-12-14: one CSV per line per day (`audit-logs/<LINE>/`), tally per line with `minutes_source_to_dest1` and SLOW flag, `config.lm.ini` for LM1–LM4, import skips `enabled: false`.
 - 2026-12-15: each folder is checked in its own thread (LM4's slow archive no longer delays the others); `archive_poll_seconds` can be set per line; LM config: poll 2 s, LMM1–LMM3 archive every 5 s (those archives are emptied within ~1 min, so 60 s missed about half the files).
-\n- 2026-12-15: tally gives a plain `result` per file (COPIED / PARTLY_COPIED / NOT_COPIED_MOVED_TO_ARCHIVE / NOT_COPIED_YET) instead of OK/MISSING (archive gaps are not a problem: the plant takes files out of MES-Archive); new columns `seconds_source_to_archive` and `smt_monitor_archived` (read from smt-monitor's app.log, option `--smt-log`).\n
+
+- 2026-12-15: tally gives a plain `result` per file (COPIED / PARTLY_COPIED / NOT_COPIED_MOVED_TO_ARCHIVE / NOT_COPIED_YET) instead of OK/MISSING (archive gaps are not a problem: the plant takes files out of MES-Archive); new columns `seconds_source_to_archive` and `smt_monitor_archived` (read from smt-monitor's app.log, option `--smt-log`).
